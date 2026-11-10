@@ -9,8 +9,10 @@
 | 类别过滤、时间与优先级、单次通知上限、失败重试 | 已实现 | `priorities.py`、`pipeline.py`、`storage.py` | `test_pipeline.py`、`test_sources.py` |
 | 可选 LLM 分析、中文摘要、缓存、限额与回退 | 已实现 | `analysis.py`、`llm.py`、`storage.py` | `test_llm.py`；测试模拟外部 API |
 | CLI 单次抓取、查看、通知及定时运行 | 已实现 | `__main__.py`、`pipeline.py` | `test_pipeline.py`、`test_llm.py` |
-| 桌面六页、搜索筛选、已读、设置保存 | 已实现 | `desktop/src/App.tsx`、`api.ts`、`desktop_service.py` | `test_desktop_service.py`；既有打包窗口检查见 `phase4-desktop.md` |
-| 桌面后台定时刷新、手动刷新共用单工作线程 | 已实现 | `desktop_service.py`、`pipeline.py` | `test_desktop_service.py` 覆盖单服务所有权；手动/定时交错的回归场景待补 |
+| 桌面导航、搜索筛选、已读、设置保存 | 已实现 | `desktop/src/App.tsx`、`api.ts`、`desktop_service.py` | `test_desktop_service.py`；既有打包窗口检查见 `phase4-desktop.md` |
+| 空库启动静默抓取、手动与定时刷新合并 | 已实现 | `desktop_service.py`、`pipeline.py`、`storage.py`、`App.tsx` | `test_phase6.py` 覆盖首次任务并发、旧来源基线、失败重试和非空库重启 |
+| 原文提取、中文解读、覆盖提示与缓存 | 已实现 | `ingestion.py`、`analysis.py`、`ArticleAnalysis.tsx` | `test_phase6.py` 覆盖地址与 robots 检查、Free/BYOK、限额、缓存重启与修订失效 |
+| 评测来源、分组柱状图与离线快照 | 已实现 | `benchmarks.py`、`storage.py`、`BenchmarkDashboard.tsx` | `test_phase6.py` 覆盖三个适配器、格式校验和失败保留快照；实时拉取验收见 Phase 6 记录 |
 | Windows 托盘、关闭隐藏、单实例与子进程退出 | 已实现，待完整验收 | `desktop/src-tauri/src/main.rs` | 需按 `test-strategy.md` 在打包程序中验收 |
 | Windows 启动反馈、service 控制台抑制与连接重试 | 已实现，待完整安装验收 | `desktop/src-tauri/src/main.rs`、`desktop/src/App.tsx` | 0.5.0 NSIS 空数据安装、首次抓取、无独立控制台、关闭退出及旧库恢复通过；独立 Windows 账户仍待验证 |
 | Windows 原生通知及原文链接 | 已实现，待打包验收 | `notifications.py`、`pipeline.py` | `test_news.py`、`test_llm.py`；打包后显示与点击待验收 |

@@ -29,3 +29,11 @@ Phase 5 扩展：文章新增可空 `updated_at`（来源修订时间）和 `fet
 启动流程仍使用相同的 JSON 行协议。Tauri 不在 setup 中等待 `get_state`；前端首次异步请求期间显示加载状态，连接失败时展示错误并可重试。窗口初始可见性和关闭到托盘偏好由 Tauri 直接读取同一份 `preferences.json`，字段名与 Python 服务保持一致；`--minimized` 启动参数也会隐藏主窗口。
 
 内部通知边界以 `NotificationService.send(NewsItem) -> None` 为基础；Windows 实现还支持多篇新闻分组发送。单条 toast 使用标题、摘要前 180 字和原始 URL 作为点击链接；分组 toast 点击第一篇的原文。当前没有持久化的通用“通知事件”总线或事件表。
+
+## Phase 6 增量
+
+- `refresh` 立即返回状态并异步执行。若已有刷新任务，返回该任务状态。`get_status` 只读取状态，新增 `refresh_state`（`idle`、`running`、`complete`、`failed`）、`initial_fetch` 和 `refresh_error`。服务启动时按数据库总篇数判断是否首次抓取。空库入库的文章强制标记为 `baseline`，即使某个来源曾初始化过。
+- `get_article_analysis({id})` 查询缓存或任务状态，`analyze_article({id})` 显式发起任务。两者返回 `idle`、`running`、`complete`、`unavailable` 或 `failed`。成功含 `summary` 和 `coverage`（`full` 表示送入全部已提取且明确归属原文的段落，`partial` 表示截断或正文边界不确定）。失败可附 `reason`。原文全文不会写入 SQLite。
+- `llm_cache` 沿用原表。原文索引依据文章 ID、规范 URL、标题、摘录、来源修订时间、服务商、模型、上下文限制和提示词版本定位摘要。数据键另含提取内容指纹。索引与数据同时提交，通知摘要仍使用原有缓存键。发布方未在 feed 中更新修订元数据时，缓存不会主动重抓页面。
+- `get_benchmarks({refresh_id?})` 返回来源目录、可空 `snapshot` 和 `loading`、`stale`、`failed` 标志。首次进入时自动刷新过期来源，`refresh_id` 可重抓指定来源。设置 `benchmark_refresh_hours` 默认为 24，可从桌面设置或配置文件修改。
+- `benchmark_snapshots` 按评测 ID 保存最后成功的 JSON 快照。快照保存来源组织、URL、抓取时间、数据集、指标、单位、排序方向与分组。记录保存来源发布的模型标签、可空模型版本、分数、评测日期、评测配置和核验类型。未披露的日期或版本保留为 `null`。一份快照的原子替换不会修改文章或通知表。

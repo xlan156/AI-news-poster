@@ -1,5 +1,6 @@
 """SQLite persistence and notification state."""
 
+import json
 import sqlite3
 import hashlib
 import re
@@ -59,6 +60,9 @@ class Store:
                 url TEXT PRIMARY KEY, last_attempt TEXT NOT NULL, last_success TEXT,
                 state TEXT NOT NULL, last_error TEXT NOT NULL DEFAULT '', articles_added INTEGER NOT NULL DEFAULT 0
             );
+            CREATE TABLE IF NOT EXISTS benchmark_snapshots (
+                benchmark_id TEXT PRIMARY KEY, snapshot_json TEXT NOT NULL
+            );
         """)
         columns = {row[1] for row in self.db.execute("PRAGMA table_info(articles)")}
         for name, definition in (("organization", "TEXT NOT NULL DEFAULT ''"), ("category", "TEXT NOT NULL DEFAULT 'company_news'"), ("dedupe_key", "TEXT"), ("updated_at", "TEXT"), ("fetched_at", "TEXT")):
@@ -66,6 +70,7 @@ class Store:
                 self.db.execute(f"ALTER TABLE articles ADD COLUMN {name} {definition}")
         self.db.execute("UPDATE articles SET fetched_at = first_seen_at WHERE fetched_at IS NULL")
         self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS articles_dedupe_key ON articles(dedupe_key) WHERE dedupe_key IS NOT NULL")
+        self.db.commit()
 
     def close(self) -> None:
         self.db.close()
@@ -73,8 +78,8 @@ class Store:
     def is_feed_initialized(self, url: str) -> bool:
         return self.db.execute("SELECT 1 FROM initialized_feeds WHERE url = ?", (url,)).fetchone() is not None
 
-    def save_feed(self, feed_url: str, items: list[NewsItem]) -> int:
-        baseline = not self.is_feed_initialized(feed_url)
+    def save_feed(self, feed_url: str, items: list[NewsItem], *, initial: bool = False) -> int:
+        baseline = initial or not self.is_feed_initialized(feed_url)
         seen = datetime.now(timezone.utc).isoformat()
         added = 0
         with self.db:
@@ -213,6 +218,18 @@ class Store:
 
     def count(self) -> int:
         return self.db.execute("SELECT COUNT(*) FROM articles").fetchone()[0]
+
+    def article(self, article_id: str):
+        return self.db.execute("SELECT * FROM articles WHERE id = ?", (article_id,)).fetchone()
+
+    def benchmark_snapshot(self, benchmark_id: str) -> dict | None:
+        row = self.db.execute("SELECT snapshot_json FROM benchmark_snapshots WHERE benchmark_id = ?", (benchmark_id,)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def save_benchmark_snapshot(self, snapshot: dict) -> None:
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO benchmark_snapshots VALUES (?, ?)",
+                            (snapshot["id"], json.dumps(snapshot, ensure_ascii=False, allow_nan=False)))
 
     def cache_get(self, key: str) -> str | None:
         row = self.db.execute("SELECT analysis_json FROM llm_cache WHERE cache_key = ?", (key,)).fetchone()

@@ -31,6 +31,8 @@ def refresh(
     fetcher: FeedFetcher,
     notify: bool = False,
     notifier_factory: Callable[[], NotificationService] | None = None,
+    *,
+    initial: bool = False,
 ) -> RefreshResult:
     ok = failed = added = sent = 0
     for feed in config.feeds:
@@ -38,7 +40,7 @@ def refresh(
             continue
         try:
             items = fetcher.fetch(feed)
-            added_here = store.save_feed(feed.url, items)
+            added_here = store.save_feed(feed.url, items, initial=initial)
             store.set_source_status(feed.url, "ok", added_here)
             logger.info("%s: %d entries, %d new", feed.name, len(items), added_here)
             added += added_here

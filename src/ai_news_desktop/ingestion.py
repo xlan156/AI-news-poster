@@ -2,9 +2,13 @@
 
 import hashlib
 import html
+import ipaddress
 import logging
 import re
+import socket
+import time
 from calendar import timegm
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from html.parser import HTMLParser
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
@@ -243,3 +247,193 @@ class FeedFetcher:
     def fetch(self, source: Feed) -> list[NewsItem]:
         adapter: SourceAdapter = self.webpage if source.type == "webpage" else self.rss
         return adapter.fetch(source)
+
+
+def bounded_body(response: httpx.Response, max_bytes: int, deadline: float) -> bytes:
+    body = bytearray()
+    for chunk in response.iter_bytes(chunk_size=16384):
+        if len(body) + len(chunk) > max_bytes or time.monotonic() > deadline:
+            raise ValueError("response exceeded download limits")
+        body.extend(chunk)
+    return bytes(body)
+
+
+class ArticleUnavailable(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class ArticleContent:
+    paragraphs: tuple[str, ...]
+    scoped: bool
+
+
+class _ArticleBody(HTMLParser):
+    VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
+    SKIP = {"aside", "button", "dialog", "footer", "form", "head", "header", "iframe", "nav", "noscript", "script", "style", "svg", "template"}
+    BLOCK = {"blockquote", "dd", "h2", "h3", "h4", "li", "p", "pre", "tr"}
+
+    def __init__(self):
+        super().__init__()
+        self.stack: list[tuple[str, bool, tuple[int, int]]] = []
+        self.current: list[str] = []
+        self.blocks: dict[tuple[int, int], list[str]] = {}
+        self.section_count = 0
+        self.restricted = False
+
+    def handle_starttag(self, tag, attrs):
+        attributes = dict(attrs)
+        marker = " ".join(attributes.get(key) or "" for key in ("id", "class")).lower()
+        if tag == "meta":
+            name = (attributes.get("name") or attributes.get("property") or attributes.get("itemprop") or "").lower()
+            value = (attributes.get("content") or "").lower()
+            self.restricted |= (
+                (name in {"robots", "ai-news-desktop"} and bool(re.search(r"\b(?:noai|noarchive)\b", value)))
+                or (name == "isaccessibleforfree" and value == "false")
+            )
+        if tag in {"div", "section", "form", "dialog", "iframe"} and re.search(r"(?:^|[\s_-])(?:paywall|captcha)(?:$|[\s_-])", marker):
+            self.restricted = True
+        if tag in self.VOID:
+            if tag == "br":
+                self.current.append(" ")
+            return
+        if tag in self.BLOCK:
+            self.handle_endtag(tag)
+        if len(self.stack) >= 128:
+            raise ArticleUnavailable("publisher markup is too deeply nested")
+        _, hidden, scope = self.stack[-1] if self.stack else ("", False, (0, 0))
+        hidden |= (tag in self.SKIP or "hidden" in attributes or attributes.get("aria-hidden") == "true"
+                   or attributes.get("role") in {"navigation", "complementary"}
+                   or bool(re.search(r"(?:^|[\s_-])(?:cookie|related|sidebar|newsletter|advertisement)(?:$|[\s_-])", marker)))
+        rank = 2 if tag == "article" or attributes.get("itemprop") == "articleBody" else (
+            1 if tag == "main" or attributes.get("role") == "main" else 0)
+        if rank > scope[0]:
+            self.section_count += 1
+            scope = (rank, self.section_count)
+        self.stack.append((tag, hidden, scope))
+
+    def handle_startendtag(self, tag, attrs):
+        self.handle_starttag(tag, attrs)
+        if tag not in self.VOID:
+            self.handle_endtag(tag)
+
+    def handle_data(self, data):
+        if self.stack and not self.stack[-1][1] and any(frame[0] in self.BLOCK for frame in self.stack):
+            self.current.append(data)
+
+    def handle_endtag(self, tag):
+        for index in range(len(self.stack) - 1, -1, -1):
+            if self.stack[index][0] != tag:
+                continue
+            if any(frame[0] in self.BLOCK for frame in self.stack[index:]):
+                text = " ".join("".join(self.current).split())
+                if text:
+                    scope = self.stack[-1][2]
+                    self.blocks.setdefault(scope, []).append(text)
+                self.current.clear()
+            del self.stack[index:]
+            break
+
+
+def extract_article_body(page: str) -> ArticleContent:
+    parser = _ArticleBody()
+    parser.feed(page)
+    parser.close()
+    if parser.restricted or re.search(r'["\']isAccessibleForFree["\']\s*:\s*(?:false|["\']false["\'])', page, re.I):
+        raise ArticleUnavailable("publisher has restricted access")
+    candidates = [(rank, sum(map(len, unique)), unique) for (rank, _), blocks in parser.blocks.items()
+                  if (unique := tuple(dict.fromkeys(blocks)))]
+    if candidates:
+        rank, _, paragraphs = max((candidate for candidate in candidates if candidate[1] >= 200),
+                                  default=(0, 0, ()), key=lambda candidate: candidate[:2])
+        if paragraphs:
+            return ArticleContent(paragraphs, scoped=rank == 2)
+    raise ArticleUnavailable("no readable article body")
+
+
+def _public_target(url: str) -> tuple[httpx.URL, str]:
+    validate_url(url)
+    parts = urlsplit(url)
+    port = 443 if parts.scheme == "https" else 80
+    if parts.port not in {None, port} or "\\" in url or "%" in parts.netloc:
+        raise ArticleUnavailable("unsupported article URL")
+    target = httpx.URL(url)
+    if not target.host:
+        raise ArticleUnavailable("missing article host")
+    hostname = target.raw_host.decode("ascii")
+    addresses = dict.fromkeys(ipaddress.ip_address(entry[4][0]) for entry in
+                              socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM))
+    nat64 = (ipaddress.ip_network("64:ff9b::/96"), ipaddress.ip_network("64:ff9b:1::/48"))
+    if not addresses or any(not ip.is_global or ip.is_multicast or
+                            (ip.version == 6 and (ip.ipv4_mapped or ip.sixtofour or ip.teredo
+                                                  or any(ip in network for network in nat64)))
+                            for ip in addresses):
+        raise ArticleUnavailable("article URL does not resolve exclusively to public addresses")
+    # Connect to the checked address without resolving again. Preserve the original
+    # hostname for certificate verification and virtual-host routing.
+    address = min(addresses, key=lambda ip: ip.version)
+    return target.copy_with(host=str(address)), hostname
+
+
+def fetch_article_body(url: str, timeout: float = 12.0) -> ArticleContent:
+    deadline = time.monotonic() + timeout
+    user_agent = "ai-news-desktop"
+    robots: dict[tuple[str, str], RobotFileParser] = {}
+
+    def request(client, target):
+        pinned, hostname = _public_target(target)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ArticleUnavailable("publisher request timed out")
+        client.cookies.clear()
+        return client.stream("GET", pinned, headers={"Host": hostname},
+                             extensions={"sni_hostname": hostname}, timeout=remaining)
+
+    with httpx.Client(trust_env=False, follow_redirects=False,
+                      limits=httpx.Limits(max_keepalive_connections=0),
+                      headers={"User-Agent": user_agent, "Accept-Encoding": "identity"}) as client:
+        for _ in range(5):
+            validate_url(url)
+            parts = urlsplit(url)
+            origin = (parts.scheme, parts.netloc)
+            if origin not in robots:
+                rules = RobotFileParser()
+                robots_url = f"{parts.scheme}://{parts.netloc}/robots.txt"
+                for _ in range(3):
+                    with request(client, robots_url) as response:
+                        if response.is_redirect and "location" in response.headers:
+                            redirected = urlsplit(urljoin(robots_url, response.headers["location"]))
+                            if (redirected.scheme, redirected.netloc) != origin:
+                                raise ArticleUnavailable("robots.txt redirect leaves the publisher")
+                            robots_url = redirected.geturl()
+                            continue
+                        if response.status_code == 200:
+                            policy = bounded_body(response, 256_000, deadline).decode("utf-8-sig", "replace")
+                            if re.search(r"(?im)^\s*content-signal\s*:[^\n]*\bai-input\s*=\s*no\b", policy):
+                                raise ArticleUnavailable("publisher disallows AI input")
+                            rules.parse(policy.splitlines())
+                        elif response.status_code in {404, 410}:
+                            rules.parse([])
+                        else:
+                            raise ArticleUnavailable("publisher robots.txt unavailable")
+                        break
+                else:
+                    raise ArticleUnavailable("too many robots.txt redirects")
+                robots[origin] = rules
+            if not robots[origin].can_fetch(user_agent, url):
+                raise ArticleUnavailable("publisher robots.txt disallows extraction")
+            with request(client, url) as response:
+                if response.is_redirect and "location" in response.headers:
+                    destination = urljoin(url, response.headers["location"])
+                    if parts.scheme == "https" and urlsplit(destination).scheme != "https":
+                        raise ArticleUnavailable("insecure article redirect")
+                    url = destination
+                    continue
+                media_type = response.headers.get("content-type", "").split(";")[0].strip().lower()
+                if (response.status_code != 200 or media_type not in {"text/html", "application/xhtml+xml"}
+                        or re.search(r"\b(?:noai|noarchive)\b", response.headers.get("x-robots-tag", ""), re.I)
+                        or re.search(r"\bai-input\s*=\s*no\b", response.headers.get("content-signal", ""), re.I)):
+                    raise ArticleUnavailable("publisher page is unavailable or restricted")
+                page = bounded_body(response, 3_000_000, deadline).decode(response.encoding or "utf-8", "replace")
+                return extract_article_body(page)
+    raise ArticleUnavailable("too many article redirects")

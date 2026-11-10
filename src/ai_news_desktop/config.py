@@ -40,6 +40,7 @@ class Config:
     home_source_quota: int = 3
     default_view: str = "official"
     default_sort: str = "recommended"
+    benchmark_refresh_hours: int = 24
     notification_sources: tuple[str, ...] = ()
     research_notifications: bool = False
     notification_categories: tuple[str, ...] = ("model_release", "research", "api_update", "product_update", "company_news")
@@ -121,7 +122,7 @@ def load_config(path: Path | None = None) -> Config:
     settings = raw.get("settings", raw)
     if not isinstance(settings, dict):
         raise ValueError("settings must be a table")
-    integer_names = ("refresh_minutes", "max_notifications_per_cycle", "max_article_age_hours", "home_source_quota")
+    integer_names = ("refresh_minutes", "max_notifications_per_cycle", "max_article_age_hours", "home_source_quota", "benchmark_refresh_hours")
     for key in integer_names:
         value = settings.get(key, getattr(Config, key))
         if type(value) is not int or value < (0 if key == "max_notifications_per_cycle" else 1):
@@ -179,6 +180,7 @@ def load_config(path: Path | None = None) -> Config:
                   max_notifications_per_cycle=settings.get("max_notifications_per_cycle", 3),
                   max_article_age_hours=settings.get("max_article_age_hours", 48),
                   notifications_enabled=enabled, home_source_quota=settings.get("home_source_quota", 3),
+                  benchmark_refresh_hours=settings.get("benchmark_refresh_hours", 24),
                   default_view=settings.get("default_view", "official"), default_sort=settings.get("default_sort", "recommended"),
                   notification_sources=tuple(notification_sources), research_notifications=research_notifications,
                   notification_categories=tuple(categories), exclude_keywords=tuple(excluded), llm=llm, news_filter=news_filter)

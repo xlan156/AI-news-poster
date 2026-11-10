@@ -4,6 +4,14 @@
 
 A lightweight Windows 11 agent for official AI lab updates. It monitors OpenAI, Anthropic, DeepSeek, and Google DeepMind; stores articles in SQLite; suppresses first-run notifications; and sends at most three relevant native Windows toasts per refresh. Optional cloud LLM analysis and Chinese summaries are available; the default is **LLM disabled**. The Phase 1 mock notification demo remains available. Phase 5 adds official, research, and history views, source health, and configurable notification sources.
 
+## Phase 6 in this checkout
+
+- The desktop opens immediately and starts one silent refresh when the local article database is empty. If the refresh fails, use the retry action in the status banner.
+- With Free API or BYOK enabled, open an article and choose **分析原文** to request a Chinese summary of its original text. The drawer shows coverage and keeps the source excerpt visible. Opening an article reads its cache without initiating an API call.
+- Open **基准评测** to see published SWE-bench Verified, LiveCodeBench, and Aider Polyglot results by evaluation cohort. Snapshots refresh when stale (24 hours by default), and successful snapshots remain available when offline. Settings controls the freshness interval. The page includes the original leaderboard and retrieval timestamp.
+
+See [the implementation and verification record](docs/phase6-implementation.md) for benchmark sources and coverage.
+
 ## Desktop installation (Windows 11)
 
 Download `AI News Desktop_0.5.0_x64-setup.exe` from [Releases](https://github.com/xlan156/AI-news-poster/releases) and run it. A desktop user does not need Python, Node.js, pnpm, or Rust. Windows 11 normally includes WebView2; the installer downloads it when absent. The installer is currently unsigned, so Windows may display a publisher warning. User news and settings remain in `%LOCALAPPDATA%\AI News Desktop` after uninstalling.
