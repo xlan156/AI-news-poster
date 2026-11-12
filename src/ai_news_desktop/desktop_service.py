@@ -2,7 +2,6 @@
 
 import json
 import logging
-import os
 import queue
 import sys
 import time
@@ -15,12 +14,17 @@ from threading import Thread
 import httpx
 
 from .benchmarks import SOURCES, fetch_benchmark
-from .config import Config, default_db_path, load_config
+from .byok import ConnectionManager, PROFILE_FIELDS
+from .config import (FREE_PROVIDERS, Config, LLMConfig, atomic_json, default_db_path,
+                     load_config, openrouter_free_model, parse_config)
+from .credentials import delete_owned_key, resolve_key, save_key
 from .analysis import Analyzer, cache_key, cached_full_article, full_article_key
-from .ingestion import ArticleUnavailable, FeedFetcher, fetch_article_body
+from .ingestion import ArticleContent, ArticleUnavailable, FeedFetcher, article_content_key, fetch_article_body, readable_body
 from .llm import make_provider
 from .models import NewsItem
+from .model_catalog import ModelCatalog
 from .pipeline import refresh
+from .providers import PROVIDERS, public_providers
 from .storage import Store
 
 log = logging.getLogger(__name__)
@@ -38,7 +42,7 @@ def public_config(config: Config, prefs: dict) -> dict:
     value["notifications"] = {"categories": value.pop("notification_categories"),
                               "exclude_keywords": value.pop("exclude_keywords"),
                               "sources": value.pop("notification_sources"), "research": value.pop("research_notifications")}
-    value["llm"]["has_api_key"] = value["llm"]["api_key_ref"].startswith("keyring:")
+    value["llm"]["has_api_key"] = config.llm.mode == "byok" or config.llm.api_key_ref.startswith("keyring:")
     value["llm"].pop("api_key_ref")
     value["preferences"] = prefs
     return value
@@ -51,13 +55,6 @@ def config_json(config: Config) -> dict:
                               "exclude_keywords": value.pop("exclude_keywords"),
                               "sources": value.pop("notification_sources"), "research": value.pop("research_notifications")}
     return value
-
-
-def atomic_json(path: Path, value: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_suffix(path.suffix + ".tmp")
-    temp.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(temp, path)
 
 
 def in_quiet_hours(prefs: dict, now: datetime | None = None) -> bool:
@@ -100,14 +97,33 @@ class DesktopService:
         self.data_dir = data_dir
         self.config_file = data_dir / "desktop.json"
         self.prefs_file = data_dir / "preferences.json"
-        self.config = load_config(self.config_file if self.config_file.exists() else None)
-        if self.config_file.exists():
+        raw = json.loads(self.config_file.read_text(encoding="utf-8")) if self.config_file.exists() else None
+        self.config = parse_config(raw) if raw is not None else load_config()
+        self.byok = ConnectionManager(raw.get("byok", {}) if raw is not None else {})
+        self.base_llm = LLMConfig(**raw.get("llm", {})) if raw is not None else self.config.llm
+        self.model_catalog = ModelCatalog(data_dir / "byok-models.json")
+        self.credential_warning = None
+        if raw is not None:
             optional_urls = {"https://research.google/blog/rss/", "https://huggingface.co/blog/feed.xml",
                              "https://export.arxiv.org/api/query?search_query=cat:cs.AI&sortBy=submittedDate&sortOrder=descending&max_results=100"}
             existing = {feed.url for feed in self.config.feeds}
             additions = tuple(feed for feed in load_config().feeds if feed.url in optional_urls and feed.url not in existing)
             if additions:
                 self.config = replace(self.config, feeds=self.config.feeds + additions)
+        legacy = self.config.llm
+        disabled_paid_profile = legacy.mode == "disabled" and (
+            legacy.provider not in FREE_PROVIDERS
+            or legacy.provider == "openrouter" and not openrouter_free_model(legacy.model)
+        )
+        if (raw is None or "byok" not in raw) and (legacy.mode == "byok" or disabled_paid_profile):
+            self.base_llm = self.byok.migrate(legacy)
+            active = self.byok.active
+            self.config = replace(self.config, llm=self.byok.connections[active].settings(active, self.base_llm)
+                                  if active else self.base_llm)
+            try:
+                self.commit_byok(active, self.byok.connections)
+            except OSError:
+                self.credential_warning = "旧连接已在本次会话载入，暂时无法保存迁移设置。"
         self.prefs = {**DEFAULT_PREFS, **(json.loads(self.prefs_file.read_text(encoding="utf-8")) if self.prefs_file.exists() else {})}
         self.store = Store(data_dir / "news.sqlite3")
         self.inbox = queue.Queue()
@@ -128,6 +144,85 @@ class DesktopService:
     def close(self):
         self.jobs.put(None)
         self.store.close()
+
+    def commit_byok(self, active, connections, *, base_llm=None):
+        base_llm = base_llm or self.base_llm
+        raw = config_json(replace(self.config, llm=base_llm))
+        raw["byok"] = self.byok.document(active, connections)
+        # Serialization normalizes the tuples used by the Config dataclass.
+        validated = parse_config(json.loads(json.dumps(raw)))
+        atomic_json(self.config_file, raw)
+        for provider in self.byok.connections.keys() | connections.keys():
+            old, new = self.byok.connections.get(provider), connections.get(provider)
+            if old and (not new or (old.api_key_ref, old.base_url, old.region) != (new.api_key_ref, new.base_url, new.region)):
+                self.model_catalog.forget(provider)
+        self.byok.connections, self.byok.active = connections, active
+        self.base_llm, self.config = base_llm, validated
+
+    def retire_key(self, reference):
+        if reference == self.base_llm.api_key_ref or any(c.api_key_ref == reference for c in self.byok.connections.values()):
+            return
+
+        def complete(_, error):
+            if error:
+                self.credential_warning = "旧密钥未能从系统凭据管理器删除。"
+
+        # Any already queued article/refresh still holds its original connection snapshot.
+        if self.refresh_state == "running" or any(job["status"] == "running" for job in self.article_jobs.values()):
+            self.submit(lambda: delete_owned_key(reference), complete)
+        else:
+            try:
+                delete_owned_key(reference)
+            except ValueError as error:
+                complete(None, error)
+
+    def submit_byok(self, work, complete):
+        def run():
+            try:
+                result = work()
+            except Exception as exc:
+                # Provider responses and request diagnostics are untrusted and may echo a key.
+                self.inbox.put(lambda error=exc: complete(None, error))
+            else:
+                self.inbox.put(lambda: complete(result, None))
+
+        Thread(target=run, daemon=True, name="byok-request").start()
+
+    def byok_command(self, method, params):
+        if method == "get_byok":
+            return {"providers": public_providers(self.byok.connections), "connections": self.byok.state(),
+                    "active": self.byok.active, "operation": dict(self.byok.operation),
+                    "credential_warning": self.credential_warning}
+        provider = params.get("provider")
+        if not isinstance(provider, str) or provider not in PROVIDERS:
+            raise ValueError("无效的服务商。")
+        saved = self.byok.connections.get(provider)
+        if method == "get_byok_catalog":
+            self.model_catalog.begin(provider, saved, self.base_llm, self.submit_byok, manual=params.get("refresh") is True)
+            return self.model_catalog.view(provider, saved)
+        if method == "configure_byok":
+            def usage(settings, response):
+                self.store.usage_record(settings.provider, settings.model, response.input_tokens,
+                                        response.output_tokens, None, "success", [])
+
+            return self.byok.start(provider, params, self.base_llm, self.submit_byok, self.commit_byok, usage, self.retire_key)
+        self.byok.check_idle()
+        if not saved:
+            raise ValueError("尚未保存该连接。")
+        if method == "activate_byok":
+            resolve_key(saved.api_key_ref)
+            self.commit_byok(provider, self.byok.connections)
+        else:
+            connections = {key: value for key, value in self.byok.connections.items() if key != provider}
+            active = self.byok.active
+            base = self.base_llm
+            if active == provider:
+                active = None
+                base = replace(base, mode="disabled")
+            self.commit_byok(active, connections, base_llm=base)
+            self.retire_key(saved.api_key_ref)
+        self.byok.operation = {}
+        return {"ok": True}
 
     def submit(self, work, complete):
         if self.worker is None:
@@ -220,8 +315,13 @@ class DesktopService:
         if row is None:
             raise ValueError("Unknown article")
         article = dict(row)
-        key = full_article_key(article, settings)
+        key = full_article_key(article, settings, config.news_filter.language)
         cached = cached_full_article(self.store, key) if settings.cache_enabled else None
+        saved_body = json.loads(self.store.cache_get(article_content_key(article)) or "null")
+        if cached and saved_body and "paragraphs" in saved_body:
+            body = ArticleContent(tuple(saved_body["paragraphs"]), saved_body["scoped"], saved_body["origin"])
+            if cached.get("body_version") != body.version:
+                cached = None
         if cached:
             return cached
         current = self.article_jobs.get(key, {"status": "idle"})
@@ -231,11 +331,30 @@ class DesktopService:
             return {"status": "unavailable", "reason": "busy"}
 
         def work():
+            body_key = article_content_key(article)
+            saved = json.loads(self.worker_store.cache_get(body_key) or "null")
+            content = None
+            content_reason = None
+            if saved and "paragraphs" in saved:
+                content = ArticleContent(tuple(saved["paragraphs"]), saved["scoped"], saved["origin"])
+            elif saved and time.time() - saved.get("failed_at", 0) < 300:
+                content_reason = saved["reason"]
             try:
-                content = fetch_article_body(article["canonical_url"])
-            except (ArticleUnavailable, ValueError, OSError, httpx.HTTPError):
-                return {"status": "unavailable", "reason": "content"}
-            return Analyzer(config, self.worker_store).analyze_full(article, content)
+                if content is None and content_reason is None:
+                    content = fetch_article_body(article["canonical_url"])
+                    self.worker_store.cache_put_many({body_key: json.dumps(asdict(content), ensure_ascii=False)})
+            except (ArticleUnavailable, ValueError, OSError, httpx.HTTPError) as exc:
+                content_reason = getattr(exc, "reason", "network")
+                self.worker_store.cache_put_many({body_key: json.dumps({"failed_at": time.time(), "reason": content_reason})})
+            if content is None:
+                if not readable_body(article["summary"]):
+                    return {"status": "unavailable", "reason": "content", "content_reason": content_reason}
+                content = ArticleContent((article["summary"],), False, "excerpt")
+            self.inbox.put(lambda: self.article_jobs[key].update(stage="analyzing", content_origin=content.origin))
+            result = Analyzer(config, self.worker_store).analyze_full(article, content)
+            if content_reason:
+                result = {**result, "content_reason": content_reason}
+            return result
 
         def complete(result, error):
             if result and result["status"] == "complete" and settings.cache_enabled:
@@ -246,7 +365,7 @@ class DesktopService:
                 old = next(job_key for job_key, job in self.article_jobs.items() if job["status"] != "running")
                 del self.article_jobs[old]
 
-        self.article_jobs[key] = {"status": "running"}
+        self.article_jobs[key] = {"status": "running", "stage": "fetching"}
         self.submit(work, complete)
         return self.article_jobs[key]
 
@@ -280,6 +399,8 @@ class DesktopService:
         return results
 
     def dispatch(self, method: str, params: dict):
+        if method in {"get_byok", "get_byok_catalog", "configure_byok", "activate_byok", "delete_byok"}:
+            return self.byok_command(method, params)
         if method == "get_state":
             return {"status": self.status(), "config": public_config(self.config, self.prefs),
                     "articles": self.articles(self.store.search_news(sort=self.config.default_sort, limit=20,
@@ -324,12 +445,23 @@ class DesktopService:
             self.store.set_read(str(params["id"]), bool(params["read"]))
             return {"ok": True}
         if method == "save_config":
-            raw = config_json(self.config)
+            raw = config_json(replace(self.config, llm=self.base_llm))
+            active = self.byok.active
             patch = params.get("patch", {})
             allowed = {"refresh_minutes", "max_notifications_per_cycle", "notifications_enabled", "home_source_quota",
                        "default_view", "default_sort", "benchmark_refresh_hours", "llm", "news_filter", "notifications", "sources"}
             if not isinstance(patch, dict) or set(patch) - allowed:
                 raise ValueError("Invalid configuration fields")
+            llm_patch = patch.get("llm", {})
+            if not isinstance(llm_patch, dict) or "api_key_ref" in llm_patch:
+                raise ValueError("Invalid LLM configuration fields")
+            if "mode" in llm_patch:
+                self.byok.check_idle()
+                if llm_patch["mode"] not in {"free", "disabled"}:
+                    raise ValueError("请通过已验证的 BYOK 连接启用自带 API Key 模式。")
+                active = None
+            if active and (set(llm_patch) & (set(PROFILE_FIELDS) | {"api_key"})):
+                raise ValueError("请在 BYOK 连接中更改服务商、模型或密钥。")
             for key, value in patch.items():
                 if key in {"llm", "news_filter", "notifications"}:
                     if not isinstance(value, dict):
@@ -338,18 +470,37 @@ class DesktopService:
                 else:
                     raw[key] = value
             key = raw["llm"].pop("api_key", "")
+            if not isinstance(key, str):
+                raise ValueError("Invalid API Key")
+            llm = raw["llm"]
+            provider = llm["provider"]
+            fallback = llm_patch.get("mode") == "free" and not ({"provider", "model"} & llm_patch.keys()) and (
+                provider not in FREE_PROVIDERS or provider == "openrouter" and not openrouter_free_model(llm["model"])
+            )
+            if fallback:
+                defaults = LLMConfig()
+                llm.update(provider=defaults.provider, model=defaults.model, request_timeout=defaults.request_timeout)
+                provider = defaults.provider
+            if fallback or provider != self.base_llm.provider:
+                if not isinstance(provider, str) or provider not in PROVIDERS:
+                    raise ValueError("Invalid LLM provider")
+                reference = "keyring:AI News Desktop:free-" + provider
+                try:
+                    resolve_key(reference)
+                except ValueError:
+                    reference = f"env:{provider.upper()}_API_KEY"
+                llm.update(api_key_ref=reference, base_url="")
             if key:
-                raw["llm"]["api_key_ref"] = "keyring:AI News Desktop:llm"
-            temp = self.config_file.with_suffix(".validate.json")
-            atomic_json(temp, raw)
-            try:
-                validated = load_config(temp)
-            finally:
-                temp.unlink(missing_ok=True)
+                if raw["llm"]["mode"] != "free":
+                    raise ValueError("请在 BYOK 连接中保存密钥。")
+                raw["llm"]["api_key_ref"] = "keyring:AI News Desktop:free-" + raw["llm"]["provider"]
+            raw["byok"] = self.byok.document(active, self.byok.connections)
+            validated = parse_config(json.loads(json.dumps(raw)))
             if key:
-                import keyring
-                keyring.set_password("AI News Desktop", "llm", key)
+                save_key(key, raw["llm"]["api_key_ref"])
             atomic_json(self.config_file, raw)
+            self.byok.active = active
+            self.base_llm = LLMConfig(**raw["llm"])
             self.config = validated
             if "refresh_minutes" in patch:
                 self.next_refresh = datetime.now().astimezone() + timedelta(minutes=self.config.refresh_minutes)

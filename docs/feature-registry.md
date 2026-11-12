@@ -11,7 +11,9 @@
 | CLI 单次抓取、查看、通知及定时运行 | 已实现 | `__main__.py`、`pipeline.py` | `test_pipeline.py`、`test_llm.py` |
 | 桌面导航、搜索筛选、已读、设置保存 | 已实现 | `desktop/src/App.tsx`、`api.ts`、`desktop_service.py` | `test_desktop_service.py`；既有打包窗口检查见 `phase4-desktop.md` |
 | 空库启动静默抓取、手动与定时刷新合并 | 已实现 | `desktop_service.py`、`pipeline.py`、`storage.py`、`App.tsx` | `test_phase6.py` 覆盖首次任务并发、旧来源基线、失败重试和非空库重启 |
-| 原文提取、中文解读、覆盖提示与缓存 | 已实现 | `ingestion.py`、`analysis.py`、`ArticleAnalysis.tsx` | `test_phase6.py` 覆盖地址与 robots 检查、Free/BYOK、限额、缓存重启与修订失效 |
+| 原文提取、中英文解读、覆盖提示与缓存 | 已修复数据链路，真实来源与 Windows 视觉验收待完成 | `ingestion.py`、`storage.py`、`analysis.py`、`desktop_service.py`、`ArticleAnalysis.tsx` | `test_article_retrieval.py`、`test_phase6.py` 覆盖 feed 全文、按需抓取、短文/噪声/编码、403/超时、API 故障、模型切换与独立正文缓存；环境限制见 `article-retrieval-fix.md` |
+| BYOK 服务商与模型选择、逐服务商保存和启用、旧连接迁移 | 已实现，待实际 Windows 凭据和服务商验收 | `providers.py`、`credentials.py`、`byok.py`、`ByokSettings.tsx` | `test_phase7.py` 模拟 DeepSeek 与 Qwen 切换、验证失败、密钥轮换、原文解读和配置写入失败 |
+| BYOK 官方模型发现、预设与失败回退 | 已实现 | `model_catalog.py`、`providers.py` | `test_phase7.py` 模拟五种官方列表格式、分页、限流、文本过滤及重启缓存 |
 | 评测来源、分组柱状图与离线快照 | 已实现 | `benchmarks.py`、`storage.py`、`BenchmarkDashboard.tsx` | `test_phase6.py` 覆盖三个适配器、格式校验和失败保留快照；实时拉取验收见 Phase 6 记录 |
 | Windows 托盘、关闭隐藏、单实例与子进程退出 | 已实现，待完整验收 | `desktop/src-tauri/src/main.rs` | 需按 `test-strategy.md` 在打包程序中验收 |
 | Windows 启动反馈、service 控制台抑制与连接重试 | 已实现，待完整安装验收 | `desktop/src-tauri/src/main.rs`、`desktop/src/App.tsx` | 0.5.0 NSIS 空数据安装、首次抓取、无独立控制台、关闭退出及旧库恢复通过；独立 Windows 账户仍待验证 |

@@ -3,13 +3,19 @@
 import json
 import os
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from importlib.resources import files
 from pathlib import Path
 
 from .models import validate_url
+from .providers import PROVIDERS
 
 CATEGORIES = frozenset({"research", "model_release", "api_update", "product_update", "company_news"})
+FREE_PROVIDERS = frozenset({"openrouter", "gemini", "groq"})
+
+
+def openrouter_free_model(model: str) -> bool:
+    return model == "openrouter/free" or model.endswith(":free")
 
 
 @dataclass(frozen=True)
@@ -70,6 +76,23 @@ class LLMConfig:
 
 
 @dataclass(frozen=True)
+class Connection:
+    model: str
+    api_key_ref: str
+    base_url: str = ""
+    region: str = ""
+    request_timeout: float = 20.0
+    verified_at: str | None = None
+
+    def settings(self, provider: str, defaults: LLMConfig) -> LLMConfig:
+        preset = PROVIDERS[provider]
+        endpoint = preset.endpoint(self.region)
+        return replace(defaults, mode="byok", provider=provider, model=self.model,
+                       api_key_ref=self.api_key_ref, request_timeout=self.request_timeout,
+                       base_url=self.base_url or (endpoint if preset.regions else ""))
+
+
+@dataclass(frozen=True)
 class NewsFilterConfig:
     min_relevance_score: int = 60
     min_importance_score: int = 65
@@ -86,6 +109,10 @@ def load_config(path: Path | None = None) -> Config:
         raw = json.loads(path.read_text(encoding="utf-8"))
     else:
         raw = tomllib.loads(path.read_text(encoding="utf-8"))
+    return parse_config(raw)
+
+
+def parse_config(raw: dict) -> Config:
     if not isinstance(raw, dict) or not isinstance(raw.get("sources", raw.get("feeds")), list):
         raise ValueError("configuration requires a sources array")
     sources = []
@@ -154,14 +181,17 @@ def load_config(path: Path | None = None) -> Config:
     if set(llm_raw) - set(llm_fields) or set(filter_raw) - set(filter_fields):
         raise ValueError("unknown LLM or news_filter setting")
     llm = LLMConfig(**llm_raw)
+    byok = raw.get("byok", {})
+    if active := byok.get("active"):
+        llm = Connection(**byok["connections"][active]).settings(active, llm)
     news_filter = NewsFilterConfig(**filter_raw)
-    if llm.mode not in {"disabled", "free", "byok"} or llm.provider not in {"openai", "anthropic", "deepseek", "gemini", "groq", "openrouter", "compatible"}:
+    if llm.mode not in {"disabled", "free", "byok"} or llm.provider not in PROVIDERS:
         raise ValueError("invalid LLM mode or provider")
-    if llm.mode == "free" and llm.provider not in {"gemini", "groq", "openrouter"}:
+    if llm.mode == "free" and llm.provider not in FREE_PROVIDERS:
         raise ValueError("free mode requires gemini, groq, or openrouter")
     if not llm.model or not llm.api_key_ref.startswith(("env:", "keyring:")) or (llm.base_url and not llm.base_url.startswith("https://")):
         raise ValueError("invalid LLM model, API key reference, or base URL")
-    if llm.mode == "free" and llm.provider == "openrouter" and llm.model != "openrouter/free" and not llm.model.endswith(":free"):
+    if llm.mode == "free" and llm.provider == "openrouter" and not openrouter_free_model(llm.model):
         raise ValueError("OpenRouter free mode requires openrouter/free or a :free model")
     for name in ("max_articles_per_day", "max_requests_per_day", "max_input_tokens", "max_output_tokens", "batch_size"):
         if type(getattr(llm, name)) is not int or getattr(llm, name) < 1:
@@ -172,7 +202,7 @@ def load_config(path: Path | None = None) -> Config:
         value = getattr(llm, name)
         if value is not None and (not isinstance(value, (int, float)) or value < 0):
             raise ValueError(f"{name} must be nonnegative")
-    if type(llm.cache_enabled) is not bool or type(news_filter.translate_titles) is not bool or news_filter.language != "zh-CN":
+    if type(llm.cache_enabled) is not bool or type(news_filter.translate_titles) is not bool or news_filter.language not in {"zh-CN", "en"}:
         raise ValueError("invalid cache or language setting")
     if any(type(getattr(news_filter, name)) is not int or not 0 <= getattr(news_filter, name) <= 100 for name in ("min_relevance_score", "min_importance_score")):
         raise ValueError("news_filter scores must be 0–100")
@@ -189,3 +219,10 @@ def load_config(path: Path | None = None) -> Config:
 def default_db_path() -> Path:
     base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / ".local" / "share")
     return base / "AI News Desktop" / "news.sqlite3"
+
+
+def atomic_json(path: Path, value: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_suffix(path.suffix + ".tmp")
+    temp.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(temp, path)

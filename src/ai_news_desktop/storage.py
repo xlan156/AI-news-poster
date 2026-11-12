@@ -4,10 +4,12 @@ import json
 import sqlite3
 import hashlib
 import re
+from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 
 from .models import NewsItem
+from .ingestion import ArticleContent, article_content_key
 
 
 class Store:
@@ -97,10 +99,16 @@ class Store:
                 added += cursor.rowcount
                 if not cursor.rowcount and item.updated_at:
                     revision = item.updated_at.astimezone(timezone.utc).isoformat()
-                    self.db.execute("""UPDATE articles SET updated_at = ?
+                    self.db.execute("""UPDATE articles SET updated_at = ?, title = ?, summary = ?
                         WHERE (canonical_url = ? OR dedupe_key = ?)
                         AND (updated_at IS NULL OR updated_at < ?)""",
-                        (revision, item.url, self._dedupe_key(item), revision))
+                        (revision, item.title, item.summary, item.url, self._dedupe_key(item), revision))
+                if item.article_body:
+                    row = self.db.execute("SELECT * FROM articles WHERE canonical_url = ?", (item.url,)).fetchone()
+                    revision = item.updated_at.astimezone(timezone.utc).isoformat() if item.updated_at else None
+                    if row and row["updated_at"] == revision:
+                        self.db.execute("INSERT OR REPLACE INTO llm_cache VALUES (?, ?, ?)",
+                                        (article_content_key(dict(row)), json.dumps(asdict(ArticleContent(item.article_body, True, "feed")), ensure_ascii=False), seen))
             self.db.execute("INSERT OR IGNORE INTO initialized_feeds(url) VALUES (?)", (feed_url,))
         return added
 

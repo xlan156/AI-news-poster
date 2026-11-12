@@ -12,6 +12,7 @@ import pytest
 
 from ai_news_desktop import benchmarks, desktop_service, ingestion
 from ai_news_desktop.analysis import Analyzer, cache_key
+from ai_news_desktop.config import Connection
 from ai_news_desktop.desktop_service import DesktopService
 from ai_news_desktop.ingestion import ArticleContent, ArticleUnavailable, extract_article_body
 from ai_news_desktop.models import NewsItem
@@ -100,7 +101,11 @@ def test_empty_start_failure_can_retry_without_restarting(tmp_path, monkeypatch)
 @pytest.mark.parametrize("mode", ["free", "byok"])
 def test_full_analysis_is_explicit_background_and_persists(tmp_path, monkeypatch, mode):
     service = DesktopService(tmp_path)
-    service.dispatch("save_config", {"patch": {"llm": {"mode": mode}}})
+    if mode == "byok":
+        connection = Connection("openrouter/free", "env:OPENROUTER_API_KEY")
+        service.commit_byok("openrouter", {"openrouter": connection})
+    else:
+        service.dispatch("save_config", {"patch": {"llm": {"mode": mode}}})
     feed = next(feed for feed in service.config.feeds if feed.enabled)
     article = sample_article(feed)
     service.store.save_feed(feed.url, [article])
@@ -125,6 +130,8 @@ def test_full_analysis_is_explicit_background_and_persists(tmp_path, monkeypatch
         assert service.dispatch("get_article_analysis", params)["status"] == "idle"
         assert not entered.is_set()
         assert service.dispatch("analyze_article", params)["status"] == "running"
+        # Body-cache lookup is marshalled to the SQLite owner before networking.
+        service.inbox.get(timeout=2)()
         assert entered.wait(2)
         assert service.dispatch("get_news", {})["total"] == 1
         assert service.dispatch("analyze_article", params)["status"] == "running"

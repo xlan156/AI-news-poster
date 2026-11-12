@@ -54,7 +54,7 @@ def cache_key(item: NewsItem, settings: LLMConfig) -> str:
     return hashlib.sha256(json.dumps(content, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
-FULL_PROMPT_VERSION = "full-v1"
+FULL_PROMPT_VERSION = "full-v2"
 FULL_PROMPT = (
     'Summarize the supplied article in Simplified Chinese, in 2–4 readable paragraphs. '
     'Return only a JSON object with one string field, "summary". '
@@ -68,10 +68,10 @@ def _fingerprint(value) -> str:
     return hashlib.sha256(json.dumps(value, ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
-def full_article_key(article: dict, settings: LLMConfig) -> str:
+def full_article_key(article: dict, settings: LLMConfig, language: str = "zh-CN") -> str:
     identity = [article[field] for field in ("id", "canonical_url", "title", "summary", "updated_at")]
     configuration = [settings.provider, settings.model, settings.base_url, settings.max_input_tokens,
-                     settings.max_output_tokens, FULL_PROMPT_VERSION]
+                     settings.max_output_tokens, FULL_PROMPT_VERSION, language]
     return "full:" + _fingerprint([identity, configuration])
 
 
@@ -79,12 +79,12 @@ def _article_prompt(prefix, title, paragraphs, coverage):
     return prefix + json.dumps({"title": title, "paragraphs": paragraphs, "coverage": coverage}, ensure_ascii=False)
 
 
-def _parse_full_summary(data) -> str:
+def _parse_full_summary(data, language="zh-CN") -> str:
     if not isinstance(data, dict) or set(data) != {"summary"} or not isinstance(data["summary"], str):
         raise ValueError("invalid full article summary")
     summary = data["summary"].strip()
-    if len(summary) > 3000 or not re.search(r"[\u4e00-\u9fff]", summary):
-        raise ValueError("invalid Chinese summary")
+    if not summary or len(summary) > 3000 or (language == "zh-CN" and not re.search(r"[\u4e00-\u9fff]", summary)):
+        raise ValueError("invalid article summary")
     return summary
 
 
@@ -94,8 +94,10 @@ def cached_full_article(store: Store, key: str) -> dict | None:
         if not isinstance(pointer, str) or not pointer.startswith(key + ":"):
             return None
         data = json.loads(store.cache_get(pointer) or "null")
-        if data and data["status"] == "complete" and data["coverage"] in {"full", "partial"}:
-            _parse_full_summary({"summary": data["summary"]})
+        if data and data["status"] == "complete" and data["coverage"] in {"full", "partial", "excerpt"}:
+            if data["coverage"] == "excerpt" and time.time() - data.get("completed_at", 0) >= 300:
+                return None
+            _parse_full_summary({"summary": data["summary"]}, data.get("language", "zh-CN"))
             return data
     except (KeyError, ValueError, TypeError):
         pass
@@ -226,8 +228,8 @@ class Analyzer:
     def analyze_full(self, article: dict, content: ArticleContent) -> dict:
         if self.settings.mode == "disabled":
             return {"status": "unavailable", "reason": "disabled"}
-        index_key = full_article_key(article, self.settings)
-        body_key = index_key + ":" + _fingerprint(content.paragraphs)
+        index_key = full_article_key(article, self.settings, self.prefs.language)
+        body_key = index_key + ":" + content.version
         if self.settings.cache_enabled:
             cached = cached_full_article(self.store, index_key)
             if cached and self.store.cache_get(index_key) == json.dumps(body_key):
@@ -235,6 +237,10 @@ class Analyzer:
 
         title = str(article["title"])[:300]
         prefix = FULL_PROMPT + "\nARTICLE_JSON:\n"
+        if self.prefs.language == "en":
+            prefix = prefix.replace("Simplified Chinese", "English")
+        if content.origin == "excerpt":
+            prefix += 'Only a source excerpt is available. Write a brief excerpt-based summary; do not infer the full article.\n'
         paragraphs = []
         for paragraph in content.paragraphs:
             candidate = _article_prompt(prefix, title, [*paragraphs, paragraph], "partial")
@@ -249,15 +255,19 @@ class Analyzer:
                 if snippet:
                     paragraphs.append(snippet)
             break
-        if not paragraphs or sum(map(len, paragraphs)) < 80:
+        if not paragraphs or sum(map(len, paragraphs)) < 20:
             return {"status": "unavailable", "reason": "input_limit"}
         coverage = "full" if content.scoped and tuple(paragraphs) == content.paragraphs else "partial"
+        if content.origin == "excerpt":
+            coverage = "excerpt"
         prompt = _article_prompt(prefix, title, paragraphs, coverage)
-        summary, reason = self._generate(prompt, [article["id"]], _parse_full_summary)
+        summary, reason = self._generate(prompt, [article["id"]], lambda data: _parse_full_summary(data, self.prefs.language))
         if summary is None:
             return {"status": "unavailable" if reason == "quota" else "failed", "reason": reason}
 
-        result = {"status": "complete", "summary": summary, "coverage": coverage}
+        result = {"status": "complete", "summary": summary, "coverage": coverage, "language": self.prefs.language,
+                  "provider": self.settings.provider, "model": self.settings.model, "content_origin": content.origin,
+                  "completed_at": time.time(), "body_version": content.version}
         if self.settings.cache_enabled:
             self.store.cache_put_many({index_key: json.dumps(body_key),
                                        body_key: json.dumps(result, ensure_ascii=False)})

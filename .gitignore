@@ -25,6 +25,10 @@ desktop/dist/
 desktop/src-tauri/target/
 desktop/src-tauri/service/*.exe
 .pytest-tmp/
+# Temporary pytest runs (baselines and phase verification).
+.pytest-*/
+.coverage.*
+coverage.xml
 .cargo-home/
 ai-news-service.spec
 $RECYCLE.BIN/

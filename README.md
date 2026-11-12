@@ -12,9 +12,17 @@ A lightweight Windows 11 agent for official AI lab updates. It monitors OpenAI, 
 
 See [the implementation and verification record](docs/phase6-implementation.md) for benchmark sources and coverage.
 
+## Desktop BYOK setup
+
+Open **AI 设置 → 自带 API Key**, choose a provider and model, enter your API key, and select **验证并启用**. Previously saved providers can be enabled without reentering the key. For Qwen, choose the region associated with your Alibaba Cloud Model Studio key in **高级设置**. Supported providers can refresh their official model lists after the first successful connection. [Phase 7 verification steps](docs/test-strategy.md#phase-7-byok)
+
 ## Desktop installation (Windows 11)
 
 Download `AI News Desktop_0.5.0_x64-setup.exe` from [Releases](https://github.com/xlan156/AI-news-poster/releases) and run it. A desktop user does not need Python, Node.js, pnpm, or Rust. Windows 11 normally includes WebView2; the installer downloads it when absent. The installer is currently unsigned, so Windows may display a publisher warning. User news and settings remain in `%LOCALAPPDATA%\AI News Desktop` after uninstalling.
+
+## Desktop development (Windows 11)
+
+Run `.\tools\dev-desktop.ps1` from the repository root in PowerShell to open the Tauri window with React hot reload. Add `-UiOnly` for a browser preview with sample data at `http://127.0.0.1:1420`. See the [Windows development setup](docs/phase4-desktop.md#windows-development-with-hot-reload).
 
 ## Python CLI installation (Windows 11)
 
@@ -117,7 +125,7 @@ Edit `[llm]` and `[news_filter]` in [sources.toml](sources.toml). Three modes ar
 
 - `mode = "disabled"` (default): no model client or key; rule-based filtering and original title/excerpt continue to work.
 - `mode = "free"`: choose `openrouter` with `model = "openrouter/free"` (the shipped configuration), or a verified `:free` model; set `OPENROUTER_API_KEY` in your local environment. Gemini and Groq are also supported, but choose a model available on your account's free tier and inspect the account's billing/rate limits before enabling. A free API key still requires registration.
-- `mode = "byok"`: choose `openai`, `anthropic`, `deepseek`, `gemini`, `groq`, `openrouter`, or `compatible`; set the corresponding model, `api_key_ref`, and `base_url` for third-party compatible services. No code changes are needed to switch. Explicitly configure `monthly_budget_usd`, `input_usd_per_million`, and `output_usd_per_million` for a strict paid cap. If the cap is set and pricing is absent, requests are refused. Prices are **user supplied estimates**, not provider invoices.
+- `mode = "byok"`: for CLI use, choose `openai`, `anthropic`, `deepseek`, `qwen`, `gemini`, `groq`, `openrouter`, or `compatible`. Set the model and `api_key_ref`, and set an HTTPS `base_url` for a custom gateway or a Qwen region other than the Singapore default. Configure `monthly_budget_usd`, `input_usd_per_million`, and `output_usd_per_million` to apply a local paid cap to automated analysis. Requests are refused if the cap is set and pricing is absent. The calculation uses prices you supply.
 
 Provider IDs map to environment references such as `env:OPENAI_API_KEY`, `env:ANTHROPIC_API_KEY`, `env:DEEPSEEK_API_KEY`, `env:GEMINI_API_KEY`, `env:GROQ_API_KEY`, and `env:OPENROUTER_API_KEY`. For `compatible`, set an HTTPS `base_url` ending at the API version root (for example `https://your-provider.example/v1`) and an `api_key_ref`; the adapter appends `/chat/completions`. OpenAI uses Chat Completions with `max_completion_tokens`; select a model that supports this endpoint. Anthropic uses Messages; Gemini uses `generateContent`. Other compatible providers may vary in their accepted parameters and need a user-verified model ID.
 

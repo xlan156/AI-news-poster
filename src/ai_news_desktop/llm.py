@@ -1,29 +1,23 @@
-"""Small HTTP adapters for cloud text models. No client is made in disabled mode."""
+"""Small HTTP adapters shared by analysis, connection probes, and model discovery."""
 
-import os
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 from datetime import datetime, timezone
 from typing import Protocol
+from urllib.parse import quote, urlsplit
 
 import httpx
 
 from .config import LLMConfig
-
-
-DEFAULT_URLS = {
-    "openai": "https://api.openai.com/v1",
-    "deepseek": "https://api.deepseek.com",
-    "groq": "https://api.groq.com/openai/v1",
-    "openrouter": "https://openrouter.ai/api/v1",
-    "gemini": "https://generativelanguage.googleapis.com/v1beta",
-    "anthropic": "https://api.anthropic.com/v1",
-}
+from .credentials import resolve_key
+from .providers import PROVIDERS
 
 
 class ProviderError(Exception):
-    def __init__(self, message: str, *, transient: bool = False, retry_after: float | None = None):
+    def __init__(self, message: str, *, status: int | None = None,
+                 transient: bool = False, retry_after: float | None = None):
         super().__init__(message)
+        self.status = status
         self.transient = transient
         self.retry_after = retry_after
 
@@ -39,25 +33,6 @@ class LLMProvider(Protocol):
     def generate(self, prompt: str) -> LLMResponse: ...
 
 
-def resolve_key(reference: str) -> str:
-    if reference.startswith("env:"):
-        key = os.environ.get(reference[4:], "")
-    elif reference.startswith("keyring:"):
-        try:
-            import keyring
-        except ImportError as exc:
-            raise ValueError("keyring support requires pip install ai-news-desktop[secrets]") from exc
-        parts = reference.split(":", 2)
-        if len(parts) != 3 or not all(parts[1:]):
-            raise ValueError("keyring reference must be keyring:service:user")
-        key = keyring.get_password(parts[1], parts[2]) or ""
-    else:
-        raise ValueError("API key must be referenced through env: or keyring:")
-    if not key.strip():
-        raise ValueError("API key reference is empty or unavailable")
-    return key.strip()
-
-
 def _retry_after(value: str | None) -> float | None:
     if not value:
         return None
@@ -66,48 +41,104 @@ def _retry_after(value: str | None) -> float | None:
     except ValueError:
         try:
             return max(0.0, (parsedate_to_datetime(value) - datetime.now(timezone.utc)).total_seconds())
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return None
+
+
+def validate_base_url(value: str) -> str:
+    try:
+        if not value.startswith("https://") or any(c.isspace() or ord(c) < 32 for c in value):
+            raise ValueError
+        parts = urlsplit(value)
+        if not parts.hostname or parts.username is not None or parts.password is not None or "?" in value or "#" in value or "\\" in value:
+            raise ValueError
+        _ = parts.port
+        httpx.URL(value)
+    except (ValueError, httpx.InvalidURL):
+        raise ValueError("Base URL 必须是没有凭据、查询参数或片段的 HTTPS 地址。") from None
+    return value.rstrip("/")
 
 
 class HTTPProvider:
     def __init__(self, settings: LLMConfig, api_key: str):
         self.settings = settings
         self.api_key = api_key
-        self.base_url = (settings.base_url or DEFAULT_URLS.get(settings.provider, "")).rstrip("/")
-        if not self.base_url.startswith("https://"):
-            raise ValueError("provider requires an HTTPS base URL")
+        provider = PROVIDERS[settings.provider]
+        self.adapter = provider.adapter
+        self.base_url = validate_base_url(settings.base_url or provider.endpoint())
 
-    def generate(self, prompt: str) -> LLMResponse:
-        provider = self.settings.provider
-        headers = {"Content-Type": "application/json"}
-        if provider == "gemini":
-            headers["x-goog-api-key"] = self.api_key
-            url = f"{self.base_url}/models/{self.settings.model}:generateContent"
-            body = {"contents": [{"parts": [{"text": prompt}]}], "generationConfig": {"maxOutputTokens": self.settings.max_output_tokens, "responseMimeType": "application/json"}}
-        elif provider == "anthropic":
-            headers.update({"x-api-key": self.api_key, "anthropic-version": "2023-06-01"})
-            url = f"{self.base_url}/messages"
-            body = {"model": self.settings.model, "max_tokens": self.settings.max_output_tokens, "messages": [{"role": "user", "content": prompt}]}
+    def request(self, method: str, path: str, *, body=None, params=None) -> dict:
+        if self.adapter == "gemini":
+            headers = {"x-goog-api-key": self.api_key}
+        elif self.adapter == "anthropic":
+            headers = {"x-api-key": self.api_key, "anthropic-version": "2023-06-01"}
         else:
-            headers["Authorization"] = f"Bearer {self.api_key}"
-            url = f"{self.base_url}/chat/completions"
-            token_field = "max_completion_tokens" if provider == "openai" else "max_tokens"
-            body = {"model": self.settings.model, token_field: self.settings.max_output_tokens, "messages": [{"role": "user", "content": prompt}]}
+            headers = {"Authorization": f"Bearer {self.api_key}"}
         try:
             with httpx.Client(timeout=self.settings.request_timeout) as client:
-                response = client.post(url, headers=headers, json=body)
-        except (httpx.TimeoutException, httpx.TransportError) as exc:
-            raise ProviderError("provider network error", transient=True) from exc
-        if response.status_code >= 400:
-            raise ProviderError(f"provider HTTP {response.status_code}", transient=response.status_code in {408, 409, 429} or response.status_code >= 500, retry_after=_retry_after(response.headers.get("Retry-After")))
+                url = self.base_url + path
+                response = (client.post(url, headers=headers, json=body) if method == "POST"
+                            else client.get(url, headers=headers, params=params))
+        except (httpx.HTTPError, httpx.InvalidURL, ValueError):
+            raise ProviderError("provider network error", transient=True) from None
+        status = response.status_code
+        if not 200 <= status < 300:
+            raise ProviderError(f"provider HTTP {status}", status=status,
+                                transient=status in {408, 409, 429} or status >= 500,
+                                retry_after=_retry_after(response.headers.get("Retry-After")))
         try:
             payload = response.json()
-            if provider == "gemini":
-                text = payload["candidates"][0]["content"]["parts"][0]["text"]
+            if not isinstance(payload, dict):
+                raise ValueError
+            return payload
+        except ValueError:
+            raise ProviderError("provider returned an invalid response") from None
+
+    def generate(self, prompt: str, *, probe: bool = False) -> LLMResponse:
+        provider = self.settings.provider
+        model = self.settings.model
+        max_tokens = self.settings.max_output_tokens
+        if self.adapter == "gemini":
+            model = model.removeprefix("models/")
+            path = f"/models/{quote(model, safe='')}:generateContent"
+            generation = {"maxOutputTokens": max_tokens}
+            if not probe:
+                generation["responseMimeType"] = "application/json"
+            if self.settings.mode == "byok" and model.startswith("gemini-3"):
+                generation["thinkingConfig"] = {"thinkingLevel": "LOW"}
+            if probe:
+                # Gemini includes thought tokens in the output budget.
+                generation["maxOutputTokens"] = 512
+            body = {"contents": [{"parts": [{"text": prompt}]}], "generationConfig": generation}
+        elif self.adapter == "anthropic":
+            path = "/messages"
+            body = {"model": model, "max_tokens": max_tokens, "messages": [{"role": "user", "content": prompt}]}
+        else:
+            path = "/chat/completions"
+            token_field = "max_completion_tokens" if provider == "openai" else "max_tokens"
+            body = {"model": model, token_field: max_tokens, "messages": [{"role": "user", "content": prompt}]}
+            if self.settings.mode == "byok":
+                if provider == "deepseek" and model.startswith(("deepseek-flash", "deepseek-v4")):
+                    body["thinking"] = {"type": "disabled"}
+                elif provider == "qwen" and model in {"qwen-plus", "qwen-flash"}:
+                    body["enable_thinking"] = False
+                elif provider == "openai" and model.startswith("gpt-6"):
+                    body["reasoning_effort"] = "low" if model.startswith(("gpt-6-astra", "gpt-6.1-sol")) else "none"
+                    if probe and body["reasoning_effort"] == "low":
+                        body[token_field] = 512
+                elif provider == "openrouter" and model in {"openai/gpt-6-luna", "deepseek/deepseek-v4.1-flash-1017"}:
+                    body["reasoning"] = {"enabled": False}
+                elif probe and (provider in {"openrouter", "compatible"} or model.startswith(("o1", "o3", "o4"))):
+                    body[token_field] = 512
+        payload = self.request("POST", path, body=body)
+        try:
+            if self.adapter == "gemini":
+                parts = payload["candidates"][0]["content"]["parts"]
+                text = "".join(part.get("text", "") for part in parts if not part.get("thought"))
                 usage = payload.get("usageMetadata", {})
-                input_tokens, output_tokens = usage.get("promptTokenCount", 0), usage.get("candidatesTokenCount", 0)
-            elif provider == "anthropic":
+                input_tokens = usage.get("promptTokenCount", 0)
+                output_tokens = usage.get("candidatesTokenCount", 0) + usage.get("thoughtsTokenCount", 0)
+            elif self.adapter == "anthropic":
                 text = "".join(part["text"] for part in payload["content"] if part.get("type") == "text")
                 usage = payload.get("usage", {})
                 input_tokens, output_tokens = usage.get("input_tokens", 0), usage.get("output_tokens", 0)
@@ -115,15 +146,15 @@ class HTTPProvider:
                 text = payload["choices"][0]["message"]["content"]
                 usage = payload.get("usage", {})
                 input_tokens, output_tokens = usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0)
-            if not isinstance(text, str) or not text.strip():
-                raise ValueError("empty model output")
+            if not isinstance(text, str) or not text.strip() or self.api_key in text:
+                raise ValueError
             input_tokens, output_tokens = int(input_tokens), int(output_tokens)
             if input_tokens < 0 or output_tokens < 0:
-                raise ValueError("negative usage")
+                raise ValueError
             return LLMResponse(text, input_tokens, output_tokens)
-        except (KeyError, IndexError, TypeError, ValueError) as exc:
-            raise ProviderError("provider returned an invalid response") from exc
+        except (AttributeError, KeyError, IndexError, TypeError, ValueError):
+            raise ProviderError("provider returned no usable text") from None
 
 
-def make_provider(settings: LLMConfig) -> LLMProvider:
-    return HTTPProvider(settings, resolve_key(settings.api_key_ref))
+def make_provider(settings: LLMConfig, *, api_key: str | None = None) -> HTTPProvider:
+    return HTTPProvider(settings, resolve_key(settings.api_key_ref) if api_key is None else api_key)

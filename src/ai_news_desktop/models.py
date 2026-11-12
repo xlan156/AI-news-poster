@@ -35,6 +35,7 @@ class NewsItem:
     organization: str = ""
     category: str = "company_news"
     updated_at: datetime | None = None
+    article_body: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         for field in ("id", "title", "summary", "source"):

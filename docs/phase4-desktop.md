@@ -19,6 +19,32 @@ The UI uses a 216 px navigation sidebar, compact 39 px navigation rows, grouped 
 
 The shell currently waits for a long-running refresh response before it can request a new state snapshot. Navigation remains responsive because Tauri runs IPC on a blocking worker thread, but actions are serialized until refresh completes.
 
+## Windows development with hot reload
+
+Open PowerShell at the repository root. The first setup needs Node.js 22 LTS, pnpm 9, Python 3.11, stable Rust and Visual Studio C++ Build Tools. For a fresh checkout, run:
+
+```powershell
+py -3.11 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -e '.[secrets]'
+pnpm --dir desktop install --frozen-lockfile
+```
+
+If Node.js and npm are available but pnpm is missing, install it with `npm install -g pnpm@9`. An existing project-local Python environment from the README also works.
+
+Exit any running AI News Desktop instance from its tray menu, then launch the development window:
+
+```powershell
+.\tools\dev-desktop.ps1
+```
+
+Keep the PowerShell session open. Vite serves the current React UI to the Tauri window at `http://127.0.0.1:1420`. Save a TSX or CSS file to update the open window. The first native build can take time. The launcher also watches `src/ai_news_desktop` so a Python change restarts the development app and its Python service. If a development window was opened with an older launcher, exit via the tray and start it again. The development configuration runs Python from `.venv` and skips the packaged service resource.
+
+For React layout and styling with sample data, run `.\tools\dev-desktop.ps1 -UiOnly` and open the same URL in a browser. Stop one mode with Ctrl+C before switching to the other. If a restricted terminal cannot connect to the local port, run the launcher in a normal Windows PowerShell session and leave it open while editing files. Use the desktop mode for real data, IPC, tray and notification verification.
+
+The BYOK settings read the live Python provider registry. Use the desktop development window to check provider selection, connection state, and Windows Credential Manager. See [Phase 7 BYOK checks](test-strategy.md#phase-7-byok).
+
+2026-11-12 原文修复检查：本环境执行 `tools/dev-desktop.ps1 -UiOnly` 后 Vite 就绪，但浏览器会话绑定失败；执行完整 `tools/dev-desktop.ps1` 时 Tauri 持续等待本机 Vite URL，未进入编译及窗口验收。请在普通 Windows PowerShell 运行同一命令，检查新闻详情的获取/分析/全文/摘录/API 失败状态，以及 AI 设置中的原文解读语言选择。当前记录不代表 Windows 视觉验收通过。未重建 sidecar 或安装包；后续如制作 release，需按下方流程重新打包 Python。
+
 ## Build on Windows 11
 
 Prerequisites for maintainers: Python 3.11, Node.js 22, pnpm 9, stable Rust, and Visual Studio C++ Build Tools. The [GitHub Actions workflow](../.github/workflows/windows-desktop.yml) installs these and produces an NSIS installer artifact without publishing a release.

@@ -3,6 +3,7 @@
 import hashlib
 import html
 import ipaddress
+import json
 import logging
 import re
 import socket
@@ -78,7 +79,22 @@ def parse_feed(content: bytes, feed: Feed) -> list[NewsItem]:
             identifier = hashlib.sha256(url.encode("utf-8")).hexdigest()
             revision = entry.get("updated_parsed") if entry.get("updated") else None
             updated = datetime.fromtimestamp(timegm(revision), timezone.utc) if revision else None
-            items.append(NewsItem(identifier, title, summary, feed.name, url, published, feed.organization or feed.name, classify(title, summary, feed.category), updated))
+            body = ()
+            # Only explicit RSS content/Atom content is a full-body candidate.
+            # A description (including a long abstract) remains an excerpt.
+            for value in entry.get("content", []):
+                try:
+                    fragment = value.get("value", "")
+                    if value.get("type") == "text/plain":
+                        fragment = "<p>" + html.escape(fragment) + "</p>"
+                    candidate = extract_article_body("<article>" + fragment + "</article>")
+                    text = " ".join(candidate.paragraphs)
+                    if (len(text) > 500 or text != _plain_text(entry.get("summary", ""))) and not re.search(r"(?:…|\.\.\.|read more|continue reading)\s*$", text, re.I):
+                        body = candidate.paragraphs
+                        break
+                except ArticleUnavailable:
+                    pass
+            items.append(NewsItem(identifier, title, summary, feed.name, url, published, feed.organization or feed.name, classify(title, summary, feed.category), updated, body))
         except (ValueError, TypeError, OverflowError) as exc:
             logger.warning("Skipping malformed entry from %s: %s", feed.name, exc)
     if not items and not feed.official_authors:
@@ -259,13 +275,35 @@ def bounded_body(response: httpx.Response, max_bytes: int, deadline: float) -> b
 
 
 class ArticleUnavailable(ValueError):
-    pass
+    def __init__(self, message: str, reason: str = "extraction", status_code: int | None = None):
+        super().__init__(message)
+        self.reason = reason
+        self.status_code = status_code
 
 
 @dataclass(frozen=True)
 class ArticleContent:
     paragraphs: tuple[str, ...]
     scoped: bool
+    origin: str = "web"
+
+    @property
+    def version(self) -> str:
+        return hashlib.sha256(json.dumps([self.paragraphs, self.scoped, self.origin], ensure_ascii=False).encode()).hexdigest()
+
+
+def article_content_key(article: dict) -> str:
+    identity = [article.get(field) for field in ("id", "canonical_url", "title", "summary", "updated_at")]
+    return "body:v2:" + hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()
+
+
+def readable_body(text: str) -> bool:
+    """Accept brief announcements, but reject menus, empty shells and challenges."""
+    letters = sum(char.isalpha() for char in text)
+    minimum = 20 if re.search(r"[\u4e00-\u9fff]", text) else 40
+    return (letters >= minimum and letters / max(1, len(text)) > .45
+            and bool(re.search(r"[.!?。！？]", text))
+            and not re.search(r"(?:verify you are human|enable javascript|checking your browser|access denied|just a moment)", text, re.I))
 
 
 class _ArticleBody(HTMLParser):
@@ -280,6 +318,7 @@ class _ArticleBody(HTMLParser):
         self.blocks: dict[tuple[int, int], list[str]] = {}
         self.section_count = 0
         self.restricted = False
+        self.link_chars: dict[tuple[int, int], int] = {}
 
     def handle_starttag(self, tag, attrs):
         attributes = dict(attrs)
@@ -305,7 +344,7 @@ class _ArticleBody(HTMLParser):
         hidden |= (tag in self.SKIP or "hidden" in attributes or attributes.get("aria-hidden") == "true"
                    or attributes.get("role") in {"navigation", "complementary"}
                    or bool(re.search(r"(?:^|[\s_-])(?:cookie|related|sidebar|newsletter|advertisement)(?:$|[\s_-])", marker)))
-        rank = 2 if tag == "article" or attributes.get("itemprop") == "articleBody" else (
+        rank = 2 if tag == "article" or attributes.get("itemprop") == "articleBody" or re.search(r"(?:^|[\s_-])(?:article-body|article-content|post-content|entry-content|rich-text|markdown|prose)(?:$|[\s_])", marker) else (
             1 if tag == "main" or attributes.get("role") == "main" else 0)
         if rank > scope[0]:
             self.section_count += 1
@@ -318,14 +357,17 @@ class _ArticleBody(HTMLParser):
             self.handle_endtag(tag)
 
     def handle_data(self, data):
-        if self.stack and not self.stack[-1][1] and any(frame[0] in self.BLOCK for frame in self.stack):
+        if self.stack and not self.stack[-1][1] and (self.stack[-1][2][0] > 0 or any(frame[0] in self.BLOCK for frame in self.stack)):
             self.current.append(data)
+            if any(frame[0] == "a" for frame in self.stack):
+                scope = self.stack[-1][2]
+                self.link_chars[scope] = self.link_chars.get(scope, 0) + len(data.strip())
 
     def handle_endtag(self, tag):
         for index in range(len(self.stack) - 1, -1, -1):
             if self.stack[index][0] != tag:
                 continue
-            if any(frame[0] in self.BLOCK for frame in self.stack[index:]):
+            if any(frame[0] in self.BLOCK for frame in self.stack[index:]) or (tag in {"div", "section", "article", "main"} and self.current and not any(frame[0] in self.BLOCK for frame in self.stack[:index])):
                 text = " ".join("".join(self.current).split())
                 if text:
                     scope = self.stack[-1][2]
@@ -340,11 +382,13 @@ def extract_article_body(page: str) -> ArticleContent:
     parser.feed(page)
     parser.close()
     if parser.restricted or re.search(r'["\']isAccessibleForFree["\']\s*:\s*(?:false|["\']false["\'])', page, re.I):
-        raise ArticleUnavailable("publisher has restricted access")
-    candidates = [(rank, sum(map(len, unique)), unique) for (rank, _), blocks in parser.blocks.items()
-                  if (unique := tuple(dict.fromkeys(blocks)))]
+        raise ArticleUnavailable("publisher has restricted access", "restricted")
+    candidates = [(scope[0], sum(map(len, unique)), unique) for scope, blocks in parser.blocks.items()
+                  if (unique := tuple(dict.fromkeys(blocks)))
+                  and parser.link_chars.get(scope, 0) < sum(map(len, unique)) / 2]
     if candidates:
-        rank, _, paragraphs = max((candidate for candidate in candidates if candidate[1] >= 200),
+        rank, _, paragraphs = max((candidate for candidate in candidates
+                                   if readable_body(" ".join(candidate[2]))),
                                   default=(0, 0, ()), key=lambda candidate: candidate[:2])
         if paragraphs:
             return ArticleContent(paragraphs, scoped=rank == 2)
@@ -375,7 +419,7 @@ def _public_target(url: str) -> tuple[httpx.URL, str]:
     return target.copy_with(host=str(address)), hostname
 
 
-def fetch_article_body(url: str, timeout: float = 12.0) -> ArticleContent:
+def _fetch_article_body(url: str, timeout: float = 18.0) -> ArticleContent:
     deadline = time.monotonic() + timeout
     user_agent = "ai-news-desktop"
     robots: dict[tuple[str, str], RobotFileParser] = {}
@@ -410,18 +454,18 @@ def fetch_article_body(url: str, timeout: float = 12.0) -> ArticleContent:
                         if response.status_code == 200:
                             policy = bounded_body(response, 256_000, deadline).decode("utf-8-sig", "replace")
                             if re.search(r"(?im)^\s*content-signal\s*:[^\n]*\bai-input\s*=\s*no\b", policy):
-                                raise ArticleUnavailable("publisher disallows AI input")
+                                raise ArticleUnavailable("publisher disallows AI input", "restricted")
                             rules.parse(policy.splitlines())
                         elif response.status_code in {404, 410}:
                             rules.parse([])
                         else:
-                            raise ArticleUnavailable("publisher robots.txt unavailable")
+                            raise ArticleUnavailable("publisher robots.txt unavailable", "robots", response.status_code)
                         break
                 else:
                     raise ArticleUnavailable("too many robots.txt redirects")
                 robots[origin] = rules
             if not robots[origin].can_fetch(user_agent, url):
-                raise ArticleUnavailable("publisher robots.txt disallows extraction")
+                raise ArticleUnavailable("publisher robots.txt disallows extraction", "restricted")
             with request(client, url) as response:
                 if response.is_redirect and "location" in response.headers:
                     destination = urljoin(url, response.headers["location"])
@@ -433,7 +477,26 @@ def fetch_article_body(url: str, timeout: float = 12.0) -> ArticleContent:
                 if (response.status_code != 200 or media_type not in {"text/html", "application/xhtml+xml"}
                         or re.search(r"\b(?:noai|noarchive)\b", response.headers.get("x-robots-tag", ""), re.I)
                         or re.search(r"\bai-input\s*=\s*no\b", response.headers.get("content-signal", ""), re.I)):
-                    raise ArticleUnavailable("publisher page is unavailable or restricted")
-                page = bounded_body(response, 3_000_000, deadline).decode(response.encoding or "utf-8", "replace")
+                    raise ArticleUnavailable("publisher page is unavailable or restricted", "http" if response.status_code != 200 else "restricted", response.status_code)
+                raw = bounded_body(response, 3_000_000, deadline)
+                charset = re.search(r"charset\s*=\s*([^;\s]+)", response.headers.get("content-type", ""), re.I)
+                meta_charset = re.search(br'<meta\b[^>]*charset\s*=\s*["\']?([\w-]+)', raw[:4096], re.I)
+                encoding = charset[1].strip('"\'') if charset else meta_charset[1].decode("ascii") if meta_charset else "utf-8-sig"
+                try:
+                    page = raw.decode(encoding, "replace")
+                except LookupError:
+                    page = raw.decode("utf-8-sig", "replace")
                 return extract_article_body(page)
     raise ArticleUnavailable("too many article redirects")
+
+
+def fetch_article_body(url: str, timeout: float = 18.0) -> ArticleContent:
+    try:
+        return _fetch_article_body(url, timeout)
+    except (ValueError, OSError, httpx.HTTPError) as exc:
+        reason = "timeout" if isinstance(exc, httpx.TimeoutException) else getattr(exc, "reason", "network")
+        logger.warning("Article retrieval failed stage=%s domain=%s http_status=%s exception=%s",
+                       reason, urlsplit(url).hostname, getattr(exc, "status_code", None), type(exc).__name__)
+        if isinstance(exc, ArticleUnavailable):
+            raise
+        raise ArticleUnavailable("publisher request failed", reason) from exc

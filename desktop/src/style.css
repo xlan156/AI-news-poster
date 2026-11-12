@@ -39,3 +39,17 @@
 .benchmark-detail { display:flex; flex-wrap:wrap; gap:7px 16px; padding:13px 20px; background:var(--surface-2); border-top:1px solid var(--border); color:var(--muted); font-size:11px; }
 .benchmark-detail strong { color:var(--text); }
 .benchmark-links { display:flex; flex-wrap:wrap; gap:6px 12px; }
+
+.byok-settings, .byok-fields { grid-template-columns:minmax(0, 1fr); }
+.byok-status { margin:0; padding:10px 12px; background:var(--bg); border-radius:8px; overflow-wrap:anywhere; }
+.byok-status strong { margin-right:8px; }
+.byok-fields { border:0; padding:0; margin:0; min-inline-size:0; }
+.byok-model-info, .byok-feedback { margin:0; color:var(--muted); overflow-wrap:anywhere; }
+.byok-model-info small { display:block; margin-top:4px; }
+.byok-catalog, .byok-actions { display:flex; align-items:center; gap:8px 12px; flex-wrap:wrap; }
+.byok-catalog span, .byok-actions small { color:var(--muted); }
+.byok-advanced summary { display:flex; align-items:center; gap:8px; width:fit-content; list-style:none; cursor:pointer; font-size:11px; font-weight:600; }
+.byok-advanced summary::-webkit-details-marker { display:none; }
+.byok-advanced summary::after { content:""; width:6px; height:6px; border:solid currentColor; border-width:0 1px 1px 0; transform:rotate(-45deg); }
+.byok-advanced[open] summary::after { transform:rotate(45deg); }
+.byok-advanced .form-grid { margin-top:12px; padding:0; grid-template-columns:repeat(2,minmax(0,1fr)); }

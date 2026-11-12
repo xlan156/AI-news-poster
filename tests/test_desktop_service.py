@@ -161,6 +161,12 @@ def test_json_line_ipc_round_trip(tmp_path):
         response = json.loads(process.stdout.readline())
         assert response["id"] == 7
         assert "api_key_ref" not in response["result"]["config"]["llm"]
+        process.stdin.write('{"id":8,"method":"get_byok_catalog","params":{"provider":"qwen"}}\n')
+        process.stdin.flush()
+        response = json.loads(process.stdout.readline())
+        assert response["id"] == 8
+        assert response["result"]["source"] == "preset"
+        assert "qwen-plus" in {model["id"] for model in response["result"]["models"]}
     finally:
         if process.stdin:
             process.stdin.close()
